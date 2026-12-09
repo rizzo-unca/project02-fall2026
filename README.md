@@ -37,3 +37,6 @@ project02-fall2026/
 ## Development
 
 See the project documentation for detailed setup and development instructions.
+
+Export Data + Search & Filtering were implemented for 
+extra credit!

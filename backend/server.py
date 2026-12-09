@@ -13,22 +13,28 @@ HOW IT WORKS:
 5. The JSON is sent back to the client
 """
 
+import csv
+import io
+import json
+
 # Step 1: Import what we need
 import os
-from datetime import datetime
-from typing import List, Optional
+from datetime import date, datetime, time, timedelta
+from typing import List, Literal, Optional
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from sqlalchemy import or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.future import select
 from sqlalchemy.orm import sessionmaker
 
-from models import Base, Todo
+from models import Base, Category, Todo
 
 # Step 2: Load environment variables from .env file
 # Looks for .env file in current directory and parent directories
@@ -72,37 +78,53 @@ async def get_db():
 # They define the structure of data that will be sent to and from the API
 
 
+async def ensure_category_exists(db: AsyncSession, category_id: Optional[int]):
+    # Raise a 404 error if the category doesn't exist
+    if category_id is None:
+        return
+    if await db.get(Category, category_id) is None:
+        raise HTTPException(
+            status_code=404, detail=f"The category {category_id} wasn't found"
+        )
+
+
 class TodoBase(BaseModel):
-    """Base schema with common fields for todos"""
 
     title: str
     description: Optional[str] = None
     completed: bool = False
+    category_id: Optional[int] = None
 
 
 class TodoCreate(TodoBase):
-    """Schema for creating a new todo"""
-
     pass
 
 
 class TodoUpdate(BaseModel):
-    """Schema for updating a todo - all fields optional"""
-
     title: Optional[str] = None
     description: Optional[str] = None
     completed: Optional[bool] = None
+    category_id: Optional[int] = None
 
 
 class TodoResponse(TodoBase):
-    """What a todo looks like when we send it back to the client"""
-
     id: int
     created_at: datetime
     updated_at: datetime
 
     # This tells Pydantic to automatically convert SQLAlchemy models
     # (like our Todo model) into this Pydantic model
+    class Config:
+        from_attributes = True
+
+
+class CategoryCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=50)
+
+
+class CategoryResponse(CategoryCreate):
+    id: int
+
     class Config:
         from_attributes = True
 
@@ -149,17 +171,125 @@ app.add_middleware(
 # IMPORTANT: API routes must be defined BEFORE the SPA catch-all route
 
 
+class TodoQueryParams:
+    def __init__(
+        self,
+        search: Optional[str] = None,
+        completed: Optional[bool] = None,
+        category_id: Optional[int] = None,
+        uncategorized: bool = False,
+        created_after: Optional[date] = None,
+        created_before: Optional[date] = None,
+    ):
+        self.search = search
+        self.completed = completed
+        self.category_id = category_id
+        self.uncategorized = uncategorized
+        self.created_after = created_after
+        self.created_before = created_before
+
+
+def build_todo_query(params: TodoQueryParams):
+    query = select(Todo)
+    if params.search and params.search.strip():
+        pattern = f"%{params.search.strip()}%"
+        query = query.where(
+            or_(Todo.title.ilike(pattern), Todo.description.ilike(pattern))
+        )
+    if params.completed is not None:
+        query = query.where(Todo.completed == params.completed)
+    if params.uncategorized:
+        query = query.where(Todo.category_id.is_(None))
+    elif params.category_id is not None:
+        query = query.where(Todo.category_id == params.category_id)
+    if params.created_after:
+        query = query.where(
+            Todo.created_at >= datetime.combine(params.created_after, time.min)
+        )
+    if params.created_before:
+        query = query.where(
+            Todo.created_at
+            < datetime.combine(params.created_before + timedelta(days=1), time.min)
+        )
+    return query.order_by(Todo.created_at.desc())
+
+
 # READ: Get all todos
 @app.get("/todos", response_model=List[TodoResponse])
-async def get_all_todos(db: AsyncSession = Depends(get_db)):
-    """
-    Get all todos from the database.
+async def get_all_todos(
+    params: TodoQueryParams = Depends(), db: AsyncSession = Depends(get_db)
+):
+    result = await db.execute(build_todo_query(params))
+    return result.scalars().all()
 
-    Returns: A list of all todos in the database
-    """
-    result = await db.execute(select(Todo))
+
+EXPORT_FIELDS = [
+    "id",
+    "title",
+    "description",
+    "completed",
+    "category",
+    "created_at",
+    "updated_at",
+]
+
+
+# This should help people who put the data in spreadsheet applications not have issues
+def safe_cell(value: str) -> str:
+    if value and value[0] in "=+-@":
+        return "'" + value
+    return value
+
+
+@app.get("/todos/export")
+async def export_todos(
+    file_format: Literal["csv", "json"] = Query("csv", alias="format"),
+    params: TodoQueryParams = Depends(),
+    db: AsyncSession = Depends(get_db),
+):
+    """Download todos (with the same filters as GET /todos) as CSV or JSON."""
+    result = await db.execute(build_todo_query(params))
     todos = result.scalars().all()
-    return todos
+
+    category_result = await db.execute(select(Category))
+    category_names = {c.id: c.name for c in category_result.scalars().all()}
+
+    rows = [
+        {
+            "id": todo.id,
+            "title": todo.title,
+            "description": todo.description or "",
+            "completed": todo.completed,
+            "category": category_names.get(todo.category_id, ""),
+            "created_at": todo.created_at.isoformat(),
+            "updated_at": todo.updated_at.isoformat(),
+        }
+        for todo in todos
+    ]
+
+    filename = f"todos-{datetime.utcnow():%Y-%m-%d}.{file_format}"
+    headers = {"Content-Disposition": f'attachment; filename="{filename}"'}
+
+    if file_format == "json":
+        return Response(
+            content=json.dumps(rows, indent=2),
+            media_type="application/json",
+            headers=headers,
+        )
+
+    buffer = io.StringIO()
+    writer = csv.DictWriter(buffer, fieldnames=EXPORT_FIELDS)
+    writer.writeheader()
+    for row in rows:
+        for key in ("title", "description", "category"):
+            row[key] = safe_cell(row[key])
+        writer.writerow(row)
+    # The BOM makes Excel read non-English characters correctly
+    return Response(
+        content="\ufeff" + buffer.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers=headers,
+    )
 
 
 # READ: Get a single todo by ID
@@ -188,11 +318,15 @@ async def create_todo(todo: TodoCreate, db: AsyncSession = Depends(get_db)):
 
     Returns: The created todo
     """
+
+    await ensure_category_exists(db, todo.category_id)
+
     # Create a new Todo object from the request data
     db_todo = Todo(
         title=todo.title,
         description=todo.description,
         completed=todo.completed,
+        category_id=todo.category_id,
     )
 
     # Add it to the database session
@@ -225,6 +359,8 @@ async def patch_todo(
 
     # Update only the fields that were provided
     update_data = todo_update.model_dump(exclude_unset=True)
+    if "category_id" in update_data:
+        await ensure_category_exists(db, update_data["category_id"])
     for field, value in update_data.items():
         setattr(db_todo, field, value)
 
@@ -241,11 +377,7 @@ async def patch_todo(
 # Step 12: DELETE: Delete a todo
 @app.delete("/todos/{todo_id}", status_code=204)
 async def delete_todo(todo_id: int, db: AsyncSession = Depends(get_db)):
-    """
-    Delete a todo item.
 
-    Returns: 204 No Content if successful, or a 404 error if not found
-    """
     # Get the existing todo
     result = await db.execute(select(Todo).where(Todo.id == todo_id))
     db_todo = result.scalar_one_or_none()
@@ -257,6 +389,69 @@ async def delete_todo(todo_id: int, db: AsyncSession = Depends(get_db)):
     await db.delete(db_todo)
     await db.commit()
 
+    return None
+
+
+# Categories Endpoints
+@app.get("/categories", response_model=List[CategoryResponse])
+async def get_all_categories(db: AsyncSession = Depends(get_db)):
+    result = await db.execute(select(Category).order_by(Category.name))
+    return result.scalars().all()
+
+
+@app.get("/categories/{category_id}", response_model=CategoryResponse)
+async def get_category(category_id: int, db: AsyncSession = Depends(get_db)):
+    category = await db.get(Category, category_id)
+    if category is None:
+        raise HTTPException(
+            status_code=404, detail=f"Category with ID {category_id} not found"
+        )
+    return category
+
+
+@app.post("/categories", response_model=CategoryResponse, status_code=201)
+async def create_category(category: CategoryCreate, db: AsyncSession = Depends(get_db)):
+    db_category = Category(name=category.name.strip())
+    db.add(db_category)
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="Category name already exists!")
+    await db.refresh(db_category)
+    return db_category
+
+
+@app.patch("/categories/{category_id}", response_model=CategoryResponse)
+async def patch_category(
+    category_id: int, category: CategoryCreate, db: AsyncSession = Depends(get_db)
+):
+    db_category = await db.get(Category, category_id)
+    if db_category is None:
+        raise HTTPException(
+            status_code=404, detail=f"Category with ID {category_id} not found"
+        )
+    db_category.name = category.name.strip()
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="Category name already exists")
+    await db.refresh(db_category)
+    return db_category
+
+
+@app.delete("/categories/{category_id}", status_code=204)
+async def delete_category(category_id: int, db: AsyncSession = Depends(get_db)):
+    db_category = await db.get(Category, category_id)
+    if db_category is None:
+        raise HTTPException(
+            status_code=404, detail=f"Category with ID {category_id} not found"
+        )
+    await db.delete(
+        db_category
+    )  # any todo's prev. in the category become uncategorized
+    await db.commit()
     return None
 
 

@@ -20,6 +20,7 @@
   "license": "ISC",
   "type": "commonjs",
   "dependencies": {
+    "@ant-design/icons": "^6.3.4",
     "antd": "^6.7.3",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
