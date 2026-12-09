@@ -16,9 +16,6 @@ main {
     max-width: 600px;
     margin: 30px auto;
     padding: 20px;
-<<<<<<< HEAD
-}
-=======
 }
 
 .todos-container {
@@ -105,4 +102,3 @@ button:hover {
     font-style: italic;
     margin-top: 10px;
 }
->>>>>>> react-fastapi-b
