@@ -5,7 +5,10 @@ import Todos from './Todos';
 import CreateTodo from './CreateTodo';
 import Categories from './Categories';
 
-const API_URL = 'http://localhost:8000';
+const API_URL = 
+    import.meta.env.VITE_API_URL !== undefined
+        ? import.meta.env.VITE_API_URL
+        : 'http://localhost:8000';
 
 function TodoApp() {
     const { message } = AntApp.useApp();
